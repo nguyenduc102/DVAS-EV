@@ -10,6 +10,8 @@ contract DVASQuorumSettleTest is Test {
     uint256[5] internal pk = [uint256(0xA11CE), 0xB0B, 0xC0C0A, 0xD00D, 0xE1E1];
     address[5] internal sv;
     address internal payer = address(0xCAFE);
+    address internal station = address(0x57A7);
+    address internal stranger = address(0xBAD);
     uint256 internal constant RESERVE = 1000;
     uint256 internal constant CAPTURE = 720;
     uint256 internal constant REFUND = 280;
@@ -33,7 +35,10 @@ contract DVASQuorumSettleTest is Test {
 
     function _prepare(uint256 i) internal returns (DVASQuorumSettle.RBCBody memory b) {
         (bytes32 tid, bytes32 rho, bytes32 sid, bytes32 meter, bytes32 rd, bytes32 hp) = _ids(i);
+        sc.setMeterStation(meter, station);
+        vm.prank(payer);
         sc.authorize(tid, rho, sid, meter, payer, RESERVE);
+        vm.prank(station);
         sc.submitReceipt(tid, rd, hp);
         b = DVASQuorumSettle.RBCBody(tid, sid, rho, meter, rd, hp, CAPTURE, REFUND, sc.POLICY_ID(), sc.verifierSetEpoch());
     }
@@ -104,9 +109,9 @@ contract DVASQuorumSettleTest is Test {
     }
 
     function testRelease3of5() public {
+        sc.setThreshold(3);
         sc.addVerifier(sv[3]);
         sc.addVerifier(sv[4]);
-        sc.setThreshold(3);
         DVASQuorumSettle.RBCBody memory b = _prepare(3);
         (bytes[] memory s, uint64[] memory e) = _quorum(b, _idx3(0, 3, 4));
         uint256 g = gasleft();
@@ -127,9 +132,12 @@ contract DVASQuorumSettleTest is Test {
 
     function testGasLifecycle() public {
         (bytes32 tid, bytes32 rho, bytes32 sid, bytes32 meter, bytes32 rd, bytes32 hp) = _ids(50);
+        sc.setMeterStation(meter, station);
+        vm.prank(payer);
         uint256 g = gasleft();
         sc.authorize(tid, rho, sid, meter, payer, RESERVE);
         _gas("authorize", g - gasleft());
+        vm.prank(station);
         g = gasleft();
         sc.submitReceipt(tid, rd, hp);
         _gas("submitReceipt", g - gasleft());
@@ -182,6 +190,7 @@ contract DVASQuorumSettleTest is Test {
     function testRejectStaleVerifierSet() public {
         DVASQuorumSettle.RBCBody memory b = _prepare(14);
         (bytes[] memory s, uint64[] memory e) = _quorum(b, _idx(0, 1));
+        sc.setThreshold(3);
         sc.addVerifier(sv[3]);
         _expectRejected("reject_stale_verifier_set", b, s, e, "stale verifier set");
     }
@@ -269,7 +278,10 @@ contract DVASQuorumSettleTest is Test {
         _expectRejected("reject_replayed_rbc", b, s, e, "receipt not submitted");
         // same receipt digest submitted for a new trade
         (bytes32 tid2, bytes32 rho2, bytes32 sid2, bytes32 meter2,,) = _ids(2200);
+        sc.setMeterStation(meter2, station);
+        vm.prank(payer);
         sc.authorize(tid2, rho2, sid2, meter2, payer, RESERVE);
+        vm.prank(station);
         vm.expectRevert(bytes("receipt used"));
         sc.submitReceipt(tid2, b.receiptDigest, b.hPriv);
     }
@@ -277,6 +289,67 @@ contract DVASQuorumSettleTest is Test {
     function testRejectThresholdConfig() public {
         vm.expectRevert(bytes("threshold must exceed n/2"));
         sc.setThreshold(1);
+    }
+
+    // ---------------------------------------------------------------- registry and caller checks
+    function testRejectAddVerifierBelowMajority() public {
+        vm.expectRevert(bytes("threshold must exceed n/2"));
+        sc.addVerifier(sv[3]);
+        assertEq(sc.activeVerifiers(), 3);
+        sc.setThreshold(3);
+        sc.addVerifier(sv[3]);
+        assertEq(sc.activeVerifiers(), 4);
+    }
+
+    /// Any sequence of registry calls keeps n/2 < threshold <= n.
+    function testFuzzMajorityAfterAnyRegistryCall(uint256 seed) public {
+        for (uint256 k = 0; k < 40; k++) {
+            seed = uint256(keccak256(abi.encode(seed)));
+            address v = sv[(seed >> 8) % 5];
+            uint256 op = seed % 4;
+            if (op == 0) try sc.addVerifier(v) {} catch {}
+            else if (op == 1) try sc.revokeVerifier(v) {} catch {}
+            else if (op == 2) try sc.setThreshold(uint8((seed >> 16) % 7)) {} catch {}
+            else try sc.bumpVerifierEpoch(v) {} catch {}
+            assertGt(uint256(sc.threshold()) * 2, sc.activeVerifiers());
+            assertLe(uint256(sc.threshold()), sc.activeVerifiers());
+        }
+    }
+
+    function testStrangerCannotBlockReceipt() public {
+        (bytes32 tid, bytes32 rho, bytes32 sid, bytes32 meter, bytes32 rd, bytes32 hp) = _ids(60);
+        vm.prank(payer);
+        sc.authorize(tid, rho, sid, meter, payer, RESERVE);
+        vm.prank(stranger);
+        (bool ok,) = address(sc).call(abi.encodeCall(sc.submitReceipt, (tid, keccak256("junk"), keccak256("junk"))));
+        assertFalse(ok, "stranger submitted a receipt");
+        sc.setMeterStation(meter, station);
+        vm.prank(station);
+        sc.submitReceipt(tid, rd, hp); // the real receipt still gets through
+    }
+
+    function testRejectReceiptFromOtherStation() public {
+        (bytes32 tid, bytes32 rho, bytes32 sid, bytes32 meter, bytes32 rd, bytes32 hp) = _ids(61);
+        (,,, bytes32 otherMeter,,) = _ids(62);
+        sc.setMeterStation(meter, station);
+        sc.setMeterStation(otherMeter, stranger);
+        vm.prank(payer);
+        sc.authorize(tid, rho, sid, meter, payer, RESERVE);
+        vm.prank(stranger);
+        vm.expectRevert(bytes("not station of meter"));
+        sc.submitReceipt(tid, rd, hp);
+        vm.prank(stranger);
+        vm.expectRevert(bytes("not owner"));
+        sc.setMeterStation(meter, stranger);
+    }
+
+    function testRejectAuthorizeForOtherPayer() public {
+        (bytes32 tid, bytes32 rho, bytes32 sid, bytes32 meter,,) = _ids(63);
+        vm.prank(stranger);
+        (bool ok,) = address(sc).call(abi.encodeCall(sc.authorize, (tid, rho, sid, meter, payer, RESERVE)));
+        assertFalse(ok, "stranger named another payer");
+        vm.prank(payer);
+        sc.authorize(tid, rho, sid, meter, payer, RESERVE);
     }
 
     function testOneUnavailableStillSettles() public {

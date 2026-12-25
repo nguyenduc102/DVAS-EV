@@ -9,6 +9,8 @@ pragma solidity ^0.8.24;
 ///        - tid/sid/rho/receipt-digest/h_priv binding to its own state,
 ///        - capture/refund bounds against the reserved amount,
 ///        - replay state (receipt digest and RBC digest),
+///        - the caller: the payer authorizes, the registered station of the
+///          meter submits the receipt, anyone may relay the RBC,
 ///        - >= threshold ECDSA attestations from distinct, active verifiers at
 ///          the current key epoch, all over the same decision digest.
 ///      Verifier attestations are ECDSA (secp256k1): this settlement path is
@@ -55,11 +57,13 @@ contract DVASQuorumSettle {
     uint256 public activeVerifiers;
 
     mapping(address => VerifierInfo) public verifiers;
+    mapping(bytes32 => address) public meterStation;
     mapping(bytes32 => TradeRecord) public records;
     mapping(bytes32 => bool) public usedReceipts;
     mapping(bytes32 => bool) public usedRbc;
 
     event VerifierSetChanged(address indexed verifier, bool active, uint64 epoch, uint64 setEpoch);
+    event MeterStationChanged(bytes32 indexed meterId, address station);
     event Authorized(bytes32 indexed tid, address indexed payer, bytes32 rho, bytes32 sid, uint256 reserved);
     event ReceiptSubmitted(bytes32 indexed tid, bytes32 receiptDigest, bytes32 hPriv);
     event SettledByQuorum(bytes32 indexed tid, bytes32 decisionDigest, uint256 capture, uint256 refund, uint256 attestations);
@@ -93,8 +97,10 @@ contract DVASQuorumSettle {
         threshold = t;
     }
 
+    /// @notice Raise the threshold first when the larger set would leave it at n/2 or below.
     function addVerifier(address v) external onlyOwner {
         _addVerifier(v);
+        require(uint256(threshold) * 2 > activeVerifiers, "threshold must exceed n/2");
     }
 
     function revokeVerifier(address v) external onlyOwner {
@@ -118,10 +124,17 @@ contract DVASQuorumSettle {
         _setThreshold(t);
     }
 
+    /// @notice Registers the account of the station that hosts the meter.
+    function setMeterStation(bytes32 meterId, address station) external onlyOwner {
+        meterStation[meterId] = station;
+        emit MeterStationChanged(meterId, station);
+    }
+
     // ------------------------------------------------------------------ lifecycle
     function authorize(bytes32 tid, bytes32 rho, bytes32 sid, bytes32 meterId, address payer, uint256 reserved) external {
         require(tid != bytes32(0) && rho != bytes32(0) && sid != bytes32(0), "zero id");
         require(payer != address(0), "zero payer");
+        require(msg.sender == payer, "not payer");
         require(reserved > 0, "zero reserve");
         require(records[tid].status == Status.None, "trade exists");
         records[tid] = TradeRecord(payer, rho, sid, meterId, bytes32(0), bytes32(0), reserved, 0, 0, Status.Authorized);
@@ -131,6 +144,7 @@ contract DVASQuorumSettle {
     function submitReceipt(bytes32 tid, bytes32 receiptDigest, bytes32 hPriv) external {
         TradeRecord storage r = records[tid];
         require(r.status == Status.Authorized, "not authorized");
+        require(msg.sender == meterStation[r.meterId], "not station of meter");
         require(receiptDigest != bytes32(0) && hPriv != bytes32(0), "zero receipt");
         require(!usedReceipts[receiptDigest], "receipt used");
         r.receiptDigest = receiptDigest;

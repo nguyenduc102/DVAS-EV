@@ -71,7 +71,7 @@ once the environment is built):
 ```bash
 R="bash scripts/env/dvas_run.sh python"
 $R -m pytest tests -q                    # 121 passed, 165 skipped (286 passed with data/)
-(cd foundry && forge test)               # 42 tests passed
+(cd foundry && forge test)               # 47 tests passed
 $R scripts/figures/make_paper_figures.py # Figs. 2-6 into outputs/figures/
 ```
 
